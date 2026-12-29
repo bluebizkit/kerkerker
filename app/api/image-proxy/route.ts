@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+// Cover resolution may wait on a slow Douban API; allow the function
+// enough time instead of failing at the default limit.
+export const maxDuration = 60;
+
 import {
   assertSafeOutboundUrl,
   UnsafeOutboundUrlError,
@@ -208,27 +212,53 @@ function findDoubanCoverDeep(value: unknown): string | null {
   return null;
 }
 
-async function resolveDoubanCover(id: string): Promise<string | null> {
-  try {
-    const response = await fetch(
-      `https://m.douban.com/rexxar/api/v2/movie/${id}`,
-      {
-        headers: {
-          'User-Agent': DOUBAN_BROWSER_UA,
-          Referer: 'https://m.douban.com/',
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(8000),
+// m.douban.com is slow/throttled from datacenter egress: an 8s timeout
+// made roughly half of homepage covers 404. Race the movie and tv
+// endpoints with a longer timeout, retry once, and cache resolutions
+// in memory (successful image responses are already CDN-cached for a
+// year via Cache-Control above).
+const coverCache = new Map<string, string>();
+
+async function fetchDoubanCover(
+  kind: 'movie' | 'tv',
+  id: string,
+): Promise<string> {
+  const response = await fetch(
+    `https://m.douban.com/rexxar/api/v2/${kind}/${id}`,
+    {
+      headers: {
+        'User-Agent': DOUBAN_BROWSER_UA,
+        Referer: 'https://m.douban.com/',
+        Accept: 'application/json',
       },
-    );
-    if (!response.ok) return null;
-    const data: unknown = await response.json();
-    if (data && typeof data === 'object' && !Array.isArray(data)) {
-      const picked = pickDoubanCover(data as Record<string, unknown>);
-      if (picked) return picked;
+      signal: AbortSignal.timeout(25000),
+    },
+  );
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data: unknown = await response.json();
+  const cover =
+    data && typeof data === 'object' && !Array.isArray(data)
+      ? (pickDoubanCover(data as Record<string, unknown>) ??
+        findDoubanCoverDeep(data))
+      : findDoubanCoverDeep(data);
+  if (!cover) throw new Error('No cover in response');
+  return cover;
+}
+
+async function resolveDoubanCover(id: string): Promise<string | null> {
+  const cached = coverCache.get(id);
+  if (cached) return cached;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const cover = await Promise.any([
+        fetchDoubanCover('movie', id),
+        fetchDoubanCover('tv', id),
+      ]);
+      coverCache.set(id, cover);
+      return cover;
+    } catch {
+      if (attempt === 0) await delay(1000);
     }
-    return findDoubanCoverDeep(data);
-  } catch {
-    return null;
   }
+  return null;
 }
